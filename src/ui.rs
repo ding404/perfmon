@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::conns::{AggRow, ConnStat};
+use crate::session_store::ProcessHistory;
 use crate::{
     fmt_time_plus, format_bytes_short, format_speed, shanghai_hms, sparkline_max_f, App,
     MAX_HISTORY, TICK_MS, ZEBRA,
@@ -15,6 +16,34 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Paragraph, Row, Table},
     Frame,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_history_sorts_by_started_descending() {
+        let mut processes = vec![
+            ProcessHistory {
+                pid: Some(1),
+                start_ticks: 1,
+                comm: "old".into(),
+                started_at: 10,
+                stopped_at: None,
+            },
+            ProcessHistory {
+                pid: Some(2),
+                start_ticks: 2,
+                comm: "new".into(),
+                started_at: 20,
+                stopped_at: None,
+            },
+        ];
+        sort_process_history(&mut processes);
+        assert_eq!(processes[0].started_at, 20);
+        assert_eq!(processes[1].started_at, 10);
+    }
+}
 
 /// Draw a smoothed waveform as a continuous braille line.
 ///
@@ -598,6 +627,15 @@ fn format_epoch_clock(timestamp: u64) -> String {
         return "n/a".to_string();
     }
     crate::format_epoch_datetime(timestamp)
+}
+
+fn sort_process_history(processes: &mut [ProcessHistory]) {
+    processes.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| b.start_ticks.cmp(&a.start_ticks))
+            .then_with(|| a.comm.cmp(&b.comm))
+    });
 }
 
 #[derive(Clone)]

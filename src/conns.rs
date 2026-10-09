@@ -53,6 +53,83 @@ pub struct UserSession {
     pub cycles: Vec<LoginCycle>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionEventKind {
+    Login,
+    Logout,
+    ProcessStarted,
+    ProcessStopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionEvent {
+    pub tty: String,
+    pub kind: SessionEventKind,
+    pub timestamp: u64,
+    pub comm: Option<String>,
+    pub pid: Option<u32>,
+}
+
+pub(crate) fn events_for_user(row: &UserRow) -> Vec<SessionEvent> {
+    let mut events = Vec::new();
+    for session in &row.session_rows {
+        for cycle in &session.cycles {
+            events.push(SessionEvent {
+                tty: session.tty.clone(),
+                kind: SessionEventKind::Login,
+                timestamp: cycle.login_time,
+                comm: None,
+                pid: None,
+            });
+            if let Some(timestamp) = cycle.logout_time {
+                events.push(SessionEvent {
+                    tty: session.tty.clone(),
+                    kind: SessionEventKind::Logout,
+                    timestamp,
+                    comm: None,
+                    pid: None,
+                });
+            }
+            for process in &cycle.processes {
+                events.push(SessionEvent {
+                    tty: session.tty.clone(),
+                    kind: SessionEventKind::ProcessStarted,
+                    timestamp: process.started_at,
+                    comm: Some(process.comm.clone()),
+                    pid: process.pid,
+                });
+                if let Some(timestamp) = process.stopped_at {
+                    events.push(SessionEvent {
+                        tty: session.tty.clone(),
+                        kind: SessionEventKind::ProcessStopped,
+                        timestamp,
+                        comm: Some(process.comm.clone()),
+                        pid: process.pid,
+                    });
+                }
+            }
+        }
+    }
+    events.sort_by(|a, b| {
+        b.timestamp
+            .cmp(&a.timestamp)
+            .then_with(|| event_kind_rank(a.kind).cmp(&event_kind_rank(b.kind)))
+            .then_with(|| a.tty.cmp(&b.tty))
+            .then_with(|| a.comm.cmp(&b.comm))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    events
+}
+
+fn event_kind_rank(kind: SessionEventKind) -> u8 {
+    match kind {
+        SessionEventKind::ProcessStopped => 0,
+        SessionEventKind::ProcessStarted => 1,
+        SessionEventKind::Logout => 2,
+        SessionEventKind::Login => 3,
+    }
+}
+
 #[derive(Clone)]
 struct LastLogin {
     uid: u32,
@@ -1880,6 +1957,44 @@ mod tests {
         };
         assert_eq!(session.cycles.len(), 1);
         assert_eq!(session.cycles[0].processes[0].stopped_at, Some(190));
+    }
+
+    #[test]
+    fn merged_events_include_all_lifecycle_events_newest_first() {
+        let row = UserRow {
+            user: "dj".into(),
+            online: false,
+            sessions: 0,
+            last_login: 20,
+            last_process: None,
+            session_rows: vec![UserSession {
+                user: "dj".into(),
+                tty: "pts/2".into(),
+                online: false,
+                last_login: 20,
+                last_process: None,
+                cycles: vec![crate::session_store::LoginCycle {
+                    login_time: 20,
+                    logout_time: Some(30),
+                    processes: vec![crate::session_store::ProcessHistory {
+                        pid: Some(9),
+                        start_ticks: 4,
+                        comm: "bash".into(),
+                        started_at: 40,
+                        stopped_at: Some(50),
+                    }],
+                }],
+            }],
+        };
+        let events = events_for_user(&row);
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.timestamp)
+                .collect::<Vec<_>>(),
+            vec![50, 40, 30, 20]
+        );
+        assert_eq!(events.len(), 4);
     }
 
     #[test]

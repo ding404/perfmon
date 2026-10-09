@@ -190,7 +190,8 @@ impl SessionStore {
         });
     }
 
-    pub(crate) fn sessions_for_user(&self, user: &str) -> Vec<SessionHistory> {
+    #[cfg(test)]
+    fn sessions_for_user(&self, user: &str) -> Vec<SessionHistory> {
         let mut sessions: Vec<_> = self
             .sessions
             .iter()
@@ -392,11 +393,11 @@ fn decode_store(text: &str) -> Vec<SessionHistory> {
     sessions
 }
 
-fn get_or_create_session<'a>(
-    sessions: &'a mut Vec<SessionHistory>,
+fn get_or_create_session(
+    sessions: &mut Vec<SessionHistory>,
     user: String,
     tty: String,
-) -> &'a mut SessionHistory {
+) -> &mut SessionHistory {
     if let Some(index) = sessions
         .iter()
         .position(|session| session.user == user && session.tty == tty)
@@ -520,5 +521,61 @@ mod tests {
             session_store_path(1234),
             PathBuf::from("/tmp/netmon-sessions-1234.tsv")
         );
+    }
+
+    #[test]
+    fn observation_deduplicates_lifetimes_and_closes_missing_records() {
+        let mut store = SessionStore::from_histories(Vec::new());
+        let session = ObservedSession {
+            user: "alice".to_string(),
+            tty: "pts/2".to_string(),
+            login_time: 100,
+        };
+        let first = ObservedProcess {
+            user: "alice".to_string(),
+            tty: "pts/2".to_string(),
+            pid: Some(42),
+            start_ticks: 7,
+            comm: "bash".to_string(),
+            started_at: 110,
+        };
+        store.observe(
+            std::slice::from_ref(&session),
+            std::slice::from_ref(&first),
+            120,
+        );
+        store.observe(&[session], &[first], 130);
+        store.observe(&[], &[], 140);
+
+        let history = &store.sessions_for_user("alice")[0];
+        assert_eq!(history.cycles.len(), 1);
+        assert_eq!(history.cycles[0].processes.len(), 1);
+        assert_eq!(history.cycles[0].processes[0].stopped_at, Some(140));
+        assert_eq!(history.cycles[0].logout_time, Some(140));
+    }
+
+    #[test]
+    fn reused_pid_with_new_start_ticks_creates_a_second_process_record() {
+        let mut store = SessionStore::from_histories(Vec::new());
+        let session = ObservedSession {
+            user: "alice".to_string(),
+            tty: "pts/2".to_string(),
+            login_time: 100,
+        };
+        let process = |ticks, started_at| ObservedProcess {
+            user: "alice".to_string(),
+            tty: "pts/2".to_string(),
+            pid: Some(42),
+            start_ticks: ticks,
+            comm: "sh".to_string(),
+            started_at,
+        };
+        store.observe(std::slice::from_ref(&session), &[process(7, 110)], 120);
+        store.observe(&[session], &[process(8, 130)], 140);
+
+        let processes = &store.sessions_for_user("alice")[0].cycles[0].processes;
+        assert_eq!(processes.len(), 2);
+        assert_eq!(processes[0].stopped_at, Some(140));
+        assert_eq!(processes[1].stopped_at, None);
     }
 }

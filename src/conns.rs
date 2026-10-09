@@ -17,6 +17,11 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
+use crate::session_store::{
+    now_epoch_seconds, session_store_path, LoginCycle, ObservedProcess, ObservedSession,
+    SessionStore,
+};
+
 /// One currently logged-in user session read from utmp.
 #[derive(Clone)]
 pub struct LoginSession {
@@ -32,6 +37,7 @@ pub struct SessionProcess {
     pub tty: String,
     pub comm: String,
     pub started_at: u64,
+    pub pid: Option<u32>,
     pub(crate) start_ticks: u64,
 }
 
@@ -44,6 +50,7 @@ pub struct UserSession {
     pub online: bool,
     pub last_login: u64,
     pub last_process: Option<SessionProcess>,
+    pub cycles: Vec<LoginCycle>,
 }
 
 #[derive(Clone)]
@@ -158,6 +165,7 @@ struct ConnSampler {
     /// modules such as ldap/sssd that a static musl build cannot use directly).
     /// Misses are cached too, so we never re-spawn `getent` for the same uid.
     uid_cache: HashMap<u32, String>,
+    session_store: SessionStore,
 }
 
 impl ConnSampler {
@@ -181,6 +189,10 @@ impl ConnSampler {
             proc_io_prev: HashMap::new(),
             mem_total_kb: total_mem_kb(),
             uid_cache: HashMap::new(),
+            session_store: SessionStore::load(
+                session_store_path(unsafe { libc::geteuid() }),
+                now_epoch_seconds(),
+            ),
         }
     }
 
@@ -263,7 +275,30 @@ impl ConnSampler {
         let processes = self.read_all_terminal_processes();
         let sessions =
             merge_login_sessions(read_login_sessions(), infer_login_sessions(&processes));
-        let mut rows = aggregate_user_rows(&sessions, &processes);
+        let now = now_epoch_seconds();
+        let observed_sessions: Vec<ObservedSession> = sessions
+            .iter()
+            .map(|session| ObservedSession {
+                user: session.user.clone(),
+                tty: session.tty.clone(),
+                login_time: session.login_time,
+            })
+            .collect();
+        let observed_processes: Vec<ObservedProcess> = processes
+            .iter()
+            .map(|process| ObservedProcess {
+                user: process.user.clone(),
+                tty: process.tty.clone(),
+                pid: process.pid,
+                start_ticks: process.start_ticks,
+                comm: process.comm.clone(),
+                started_at: process.started_at,
+            })
+            .collect();
+        self.session_store
+            .observe(&observed_sessions, &observed_processes, now);
+        self.session_store.save(now);
+        let mut rows = rows_from_history(&self.session_store, &sessions);
         for login in self.read_last_login_cached() {
             let user = self.resolve_user(login.uid);
             if let Some(row) = rows.iter_mut().find(|row| row.user == user) {
@@ -286,6 +321,7 @@ impl ConnSampler {
                         online: false,
                         last_login: login.login_time,
                         last_process: None,
+                        cycles: Vec::new(),
                     }],
                 });
             }
@@ -334,6 +370,7 @@ impl ConnSampler {
                 tty: tty.clone(),
                 comm: info.comm,
                 started_at: boot_time.saturating_add(info.start_ticks / clk),
+                pid: Some(pid),
                 start_ticks: info.start_ticks,
             });
         }
@@ -722,6 +759,7 @@ impl Drop for ConnMonitor {
 
 /// Collapse utmp sessions by username and retain the newest login and process
 /// timestamps. Processes from terminals that are not in `sessions` are ignored.
+#[cfg(test)]
 fn aggregate_user_rows(sessions: &[LoginSession], processes: &[SessionProcess]) -> Vec<UserRow> {
     let mut rows: HashMap<String, UserRow> = HashMap::new();
     let active: HashSet<(String, String)> = sessions
@@ -746,6 +784,7 @@ fn aggregate_user_rows(sessions: &[LoginSession], processes: &[SessionProcess]) 
             online: true,
             last_login: session.login_time,
             last_process: None,
+            cycles: Vec::new(),
         });
     }
     for process in processes {
@@ -829,6 +868,88 @@ fn merge_login_sessions(
     }
     sessions.sort_by(|a, b| a.user.cmp(&b.user).then(a.tty.cmp(&b.tty)));
     sessions
+}
+
+fn rows_from_history(store: &SessionStore, active_sessions: &[LoginSession]) -> Vec<UserRow> {
+    let active: HashSet<(String, String)> = active_sessions
+        .iter()
+        .map(|session| (session.user.clone(), session.tty.clone()))
+        .collect();
+    let mut rows: HashMap<String, UserRow> = HashMap::new();
+
+    for history in &store.sessions {
+        let online = active.contains(&(history.user.clone(), history.tty.clone()));
+        let last_login = history
+            .cycles
+            .iter()
+            .map(|cycle| cycle.login_time)
+            .max()
+            .unwrap_or(0);
+        let last_process = latest_process(&history.user, &history.tty, &history.cycles);
+        let session_row = UserSession {
+            user: history.user.clone(),
+            tty: history.tty.clone(),
+            online,
+            last_login,
+            last_process: last_process.clone(),
+            cycles: history.cycles.clone(),
+        };
+        let row = rows.entry(history.user.clone()).or_insert_with(|| UserRow {
+            user: history.user.clone(),
+            online: false,
+            sessions: 0,
+            last_login: 0,
+            last_process: None,
+            session_rows: Vec::new(),
+        });
+        row.online |= online;
+        row.sessions += usize::from(online);
+        row.last_login = row.last_login.max(last_login);
+        if let Some(process) = last_process {
+            let replace = row
+                .last_process
+                .as_ref()
+                .is_none_or(|old| process_started_after(&process, old));
+            if replace {
+                row.last_process = Some(process);
+            }
+        }
+        row.session_rows.push(session_row);
+    }
+
+    for row in rows.values_mut() {
+        row.session_rows.sort_by(|a, b| {
+            b.last_login
+                .cmp(&a.last_login)
+                .then_with(|| a.tty.cmp(&b.tty))
+        });
+    }
+    let mut rows: Vec<_> = rows.into_values().collect();
+    sort_user_rows(&mut rows);
+    rows
+}
+
+fn latest_process(user: &str, tty: &str, cycles: &[LoginCycle]) -> Option<SessionProcess> {
+    cycles
+        .iter()
+        .flat_map(|cycle| cycle.processes.iter())
+        .max_by(|a, b| {
+            a.started_at
+                .cmp(&b.started_at)
+                .then_with(|| a.start_ticks.cmp(&b.start_ticks))
+        })
+        .map(|process| SessionProcess {
+            user: user.to_string(),
+            tty: tty.to_string(),
+            comm: process.comm.clone(),
+            started_at: process.started_at,
+            pid: process.pid,
+            start_ticks: process.start_ticks,
+        })
+}
+
+fn process_started_after(a: &SessionProcess, b: &SessionProcess) -> bool {
+    (a.started_at, a.start_ticks) > (b.started_at, b.start_ticks)
 }
 
 /// Read active USER_PROCESS records from the system utmp database.
@@ -1714,6 +1835,7 @@ mod tests {
                 tty: "pts/0".into(),
                 comm: "bash".into(),
                 started_at: 150,
+                pid: None,
                 start_ticks: 10,
             },
             SessionProcess {
@@ -1721,6 +1843,7 @@ mod tests {
                 tty: "pts/2".into(),
                 comm: "vim".into(),
                 started_at: 250,
+                pid: None,
                 start_ticks: 20,
             },
         ];
@@ -1733,6 +1856,30 @@ mod tests {
         assert_eq!(rows[0].last_login, 200);
         assert_eq!(rows[0].last_process.as_ref().unwrap().comm, "vim");
         assert_eq!(rows[0].last_process.as_ref().unwrap().started_at, 250);
+    }
+
+    #[test]
+    fn user_session_retains_login_cycles_and_process_stop_time() {
+        let session = UserSession {
+            user: "dj".into(),
+            tty: "pts/2".into(),
+            online: false,
+            last_login: 100,
+            last_process: None,
+            cycles: vec![crate::session_store::LoginCycle {
+                login_time: 100,
+                logout_time: Some(200),
+                processes: vec![crate::session_store::ProcessHistory {
+                    pid: Some(9),
+                    start_ticks: 4,
+                    comm: "bash".into(),
+                    started_at: 110,
+                    stopped_at: Some(190),
+                }],
+            }],
+        };
+        assert_eq!(session.cycles.len(), 1);
+        assert_eq!(session.cycles[0].processes[0].stopped_at, Some(190));
     }
 
     #[test]
@@ -1800,6 +1947,7 @@ mod tests {
                 tty: "pts/1".into(),
                 comm: "bash".into(),
                 started_at: 150,
+                pid: None,
                 start_ticks: 10,
             },
             SessionProcess {
@@ -1807,6 +1955,7 @@ mod tests {
                 tty: "pts/2".into(),
                 comm: "vim".into(),
                 started_at: 250,
+                pid: None,
                 start_ticks: 20,
             },
         ];
@@ -1906,6 +2055,7 @@ mod tests {
                 tty: "pts/1".into(),
                 comm: "bash".into(),
                 started_at: 100,
+                pid: None,
                 start_ticks: 10,
             },
             SessionProcess {
@@ -1913,6 +2063,7 @@ mod tests {
                 tty: "pts/1".into(),
                 comm: "vim".into(),
                 started_at: 200,
+                pid: None,
                 start_ticks: 20,
             },
         ];
@@ -1964,6 +2115,7 @@ mod tests {
                 tty: "pts/1".into(),
                 comm: "old".into(),
                 started_at: 300,
+                pid: None,
                 start_ticks: 10,
             },
             SessionProcess {
@@ -1971,6 +2123,7 @@ mod tests {
                 tty: "pts/1".into(),
                 comm: "new".into(),
                 started_at: 300,
+                pid: None,
                 start_ticks: 20,
             },
         ];

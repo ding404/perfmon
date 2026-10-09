@@ -64,7 +64,7 @@ impl SessionStore {
     }
 
     #[cfg(test)]
-    fn from_histories(sessions: Vec<SessionHistory>) -> Self {
+    pub(crate) fn from_histories(sessions: Vec<SessionHistory>) -> Self {
         Self {
             sessions,
             path: PathBuf::from("/tmp/netmon-session-store-test.tsv"),

@@ -731,7 +731,10 @@ impl ConnMonitor {
                     WorkerCommand::Reset => {
                         sampler.reset();
                     }
-                    WorkerCommand::Shutdown => break,
+                    WorkerCommand::Shutdown => {
+                        sampler.session_store.save(now_epoch_seconds());
+                        break;
+                    }
                 }
             }
         });
@@ -2016,6 +2019,32 @@ mod tests {
             vec![50, 40, 30, 20]
         );
         assert_eq!(events.len(), 4);
+    }
+
+    #[test]
+    fn offline_rows_are_built_from_persisted_history() {
+        let store = SessionStore::from_histories(vec![crate::session_store::SessionHistory {
+            user: "offline".into(),
+            tty: "pts/7".into(),
+            cycles: vec![crate::session_store::LoginCycle {
+                login_time: 100,
+                logout_time: Some(200),
+                processes: vec![crate::session_store::ProcessHistory {
+                    pid: Some(7),
+                    start_ticks: 8,
+                    comm: "vim".into(),
+                    started_at: 150,
+                    stopped_at: Some(180),
+                }],
+            }],
+        }]);
+        let rows = rows_from_history(&store, &[]);
+
+        assert_eq!(rows[0].user, "offline");
+        assert!(!rows[0].online);
+        assert_eq!(rows[0].last_login, 100);
+        assert_eq!(rows[0].last_process.as_ref().unwrap().comm, "vim");
+        assert_eq!(rows[0].session_rows[0].cycles.len(), 1);
     }
 
     #[test]

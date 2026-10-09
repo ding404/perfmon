@@ -21,7 +21,8 @@ main()
             ├─ /proc/diskstats         system disk sectors
             ├─ /proc/mounts + statvfs  disk-space usage
             └─ ConnMonitor::sample()   ss sockets and process metrics
-                                      └─ async reverse DNS cache
+                                      ├─ async reverse DNS cache
+                                      └─ persistent session history store
 ```
 
 The crate is split into four source responsibilities:
@@ -31,7 +32,10 @@ The crate is split into four source responsibilities:
 - `src/metrics.rs` owns Linux system-counter readers (`/proc`, `/sys`, mounts,
   and `statvfs`) without owning history or rendering state.
 - `src/conns.rs` owns socket parsing, per-connection rates, process aggregation,
-  process resource reads, service lookup, and the connection sampler worker.
+  process resource reads, service lookup, session-history integration, and the
+  connection sampler worker.
+- `src/session_store.rs` owns the versioned `/tmp` history format, lifecycle
+  transitions, atomic writes, and three-year retention pruning.
 - `src/ui.rs` owns waveform rendering, metric layout, table rendering, sorting,
   and terminal interaction presentation.
 
@@ -74,16 +78,25 @@ that reset.
 
 The same worker reads active `USER_PROCESS` records from utmp, scans `/proc`
 for processes whose controlling terminal matches an active `pts/N`, and reads
-`/var/log/lastlog` for historical login times. Sessions with the same username
-are collapsed into one row; the displayed login time is the newest value across
-utmp and lastlog. When utmp is unavailable, sessions are inferred from running
-processes with a `pts/N` controlling terminal. Accounts with no lastlog record
-are omitted when offline. A completed command or shell builtin is not
-recoverable from `/proc`, so the process column describes the newest process
-that is still running. Enter on a user row opens its terminal-specific session
-rows, sorted by login time descending; Esc returns to the aggregate user list.
-The detail view includes each session's `pts/N` terminal alongside its latest
-process name.
+`/var/log/lastlog` for fallback login times. It also loads and updates the
+uid-private `/tmp/netmon-sessions-<uid>.tsv` store. A session is keyed by
+`(username, pts/N)` and contains multiple login/logout cycles. A process
+lifetime is keyed by `pid + start_ticks`; repeated refreshes update that one
+record, a new launch creates another record, and disappearance fills its
+`STOPPED` timestamp. The store is pruned to three years and written through an
+atomic `0600` temporary-file replacement.
+
+Sessions with the same username are collapsed into one user row. When utmp is
+unavailable, sessions are inferred from running processes with a `pts/N`
+controlling terminal. The user list is sorted online first, then newest login
+descending. Enter opens session rows sorted by newest process `STARTED` time;
+Enter on a session opens its process history, while `t` opens the user's
+merged login/logout/process timeline. Esc backs out one view at a time.
+
+A completed command or shell builtin is not recoverable from `/proc`, and
+events that occurred while netmon was stopped cannot be reconstructed. Stop
+and logout timestamps are therefore best-effort and reflect the refresh that
+first notices disappearance.
 
 Reverse DNS is the only asynchronous lookup. Results are sent back through a
 channel and cached by IP. Service names are loaded from `/etc/services`.

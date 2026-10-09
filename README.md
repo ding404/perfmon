@@ -133,6 +133,12 @@ You can also run the built binary directly:
 | **Click a column title** | Sort the list by that column. Clicking the active column again flips between ascending/descending; the active column is marked with `▲`/`▼` in the header |
 | `o` | Rotate the sort column to the next column available in the current view (keyboard alternative to clicking) |
 | `O` | Toggle the sort direction (ascending ↔ descending) on the current column |
+| `u` | Toggle the users panel |
+| `Enter` (users) | Open the selected user's `(user, pts/N)` session list |
+| `↑` / `↓` (session list) | Select a session; the selected row is highlighted |
+| `Enter` (session list) | Open the selected session's process history |
+| `t` (session list) | Show the selected user's merged login/logout/process timeline |
+| `Esc` | Return one level from timeline/process history/session list; quit from the top level |
 
 Switching interfaces clears the history buffers, resets the session peak, and
 re-reads the counters of the new interface. This makes the first sample on the
@@ -261,11 +267,14 @@ The title bar shows host uptime from `/proc/uptime`. Press `u` to switch the
 lower panel to users. Active `utmp` sessions are grouped by username, and
 accounts with a record in `/var/log/lastlog` are included even when they are
 currently offline. The table shows status, session count, newest login time,
-and the newest currently running process on any online user's SSH `pts/N`
-terminal. Use ↑/↓ to position on a user and press Enter to show every session
-for that user; session rows are sorted by last login descending. Press Esc to
-return to the user list. In session detail, the `LAST PROCESS` cell includes
-the session terminal (for example `pts/2 vim`).
+and the newest process observed on any of the user's SSH `pts/N` terminals.
+Use ↑/↓ to position on a user and press Enter to show every merged
+`(username, pts/N)` session. Session rows are sorted by newest process
+`STARTED` time, then login time; ↑/↓ selects a session with a blue highlight.
+Enter opens that session's process history, including `STARTED` and `STOPPED`
+timestamps. Press `t` in the session list to merge all of that user's login,
+logout, process-start, and process-stop records into one timestamp-descending
+timeline. Esc returns one level.
 
 If the host does not expose a readable utmp file, online sessions are inferred
 from running processes with a `pts/N` controlling terminal.
@@ -274,8 +283,14 @@ Login and process timestamps use `YYYY-MM-DD HH:MM:SS` in Asia/Shanghai.
 
 The process timestamp is best-effort: processes that have already exited and
 shell builtins leave no `/proc` entry, so they cannot be recovered without
-system audit or process-accounting support. Press `u` again to return to the
-connection list. Accounts with no lastlog record are omitted.
+system audit or process-accounting support. While netmon is running, one
+process lifetime is recorded once using `pid + start_ticks`; when it
+disappears, the next refresh fills `STOPPED`. Session logout is recorded the
+same way. History is stored privately in
+`/tmp/netmon-sessions-<uid>.tsv`, retained for three years, and loaded again
+when netmon restarts. Events that happened while netmon was not running cannot
+be reconstructed. Press `u` again to return to the connection list. Accounts
+with no lastlog or persisted history are omitted.
 
 ## Project layout
 
@@ -283,7 +298,9 @@ connection list. Accounts with no lastlog record are omitted.
 src/main.rs      application state, interface counters, event loop, startup
 src/metrics.rs   Linux system metric readers from `/proc`, `/sys`, mounts, and
                  `statvfs`
-src/conns.rs     background `ss`/process sampler, connection parsing, and rates
+src/conns.rs     background `ss`/process sampler, session history integration,
+                 connection parsing, and rates
+src/session_store.rs  versioned `/tmp` session/process history and retention
 src/ui.rs        metric waveforms, layout, connection table, and sorting
 Cargo.toml       package manifest (ratatui 0.29, crossterm 0.28)
 ```

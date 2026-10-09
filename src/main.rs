@@ -1,5 +1,6 @@
 mod conns;
 mod metrics;
+mod session_store;
 mod ui;
 use conns::ConnMonitor;
 #[cfg(test)]

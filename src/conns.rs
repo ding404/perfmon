@@ -1006,6 +1006,27 @@ fn rows_from_history(store: &SessionStore, active_sessions: &[LoginSession]) -> 
     rows
 }
 
+pub(crate) fn user_session_display_rows(user: &UserRow) -> Vec<UserSession> {
+    let mut sessions = user.session_rows.clone();
+    sessions.sort_by(|a, b| {
+        let a_started = a
+            .last_process
+            .as_ref()
+            .map(|process| process.started_at)
+            .unwrap_or(0);
+        let b_started = b
+            .last_process
+            .as_ref()
+            .map(|process| process.started_at)
+            .unwrap_or(0);
+        b_started
+            .cmp(&a_started)
+            .then_with(|| b.last_login.cmp(&a.last_login))
+            .then_with(|| a.tty.cmp(&b.tty))
+    });
+    sessions
+}
+
 fn latest_process(user: &str, tty: &str, cycles: &[LoginCycle]) -> Option<SessionProcess> {
     cycles
         .iter()

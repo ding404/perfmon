@@ -2,7 +2,7 @@ mod conns;
 mod metrics;
 mod session_store;
 mod ui;
-use conns::ConnMonitor;
+use conns::{user_session_display_rows, ConnMonitor};
 #[cfg(test)]
 use conns::{AggRow, ConnStat, SessionProcess, UserRow, UserSession};
 use metrics::{
@@ -159,6 +159,12 @@ struct App {
     show_users: bool,
     /// Selected username whose individual sessions are shown in the user panel.
     selected_user: Option<String>,
+    /// Detail view inside the selected user's session list.
+    user_detail: Option<UserDetail>,
+    /// Selected session row while browsing one user's sessions.
+    session_cursor: usize,
+    /// TTY of the session whose process history is open.
+    selected_session_tty: Option<String>,
     /// Cursor in the aggregate user list; independent from table scroll offset.
     user_cursor: usize,
     /// Aggregate connections by process instead of listing each socket.
@@ -175,6 +181,12 @@ struct App {
     header_y: u16,
     /// Per-column header hitboxes `(x_start, x_end_exclusive, sort_key)` for mouse clicks.
     col_hit: Vec<(u16, u16, SortKey)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UserDetail {
+    ProcessHistory,
+    Timeline,
 }
 
 impl App {
@@ -216,6 +228,9 @@ impl App {
             focus_conns: false,
             show_users: false,
             selected_user: None,
+            user_detail: None,
+            session_cursor: 0,
+            selected_session_tty: None,
             user_cursor: 0,
             aggregate: false,
             filter_mode: false,
@@ -688,6 +703,22 @@ fn move_user_cursor(app: &mut App, delta: isize) {
     }
 }
 
+fn move_session_cursor(app: &mut App, delta: isize) {
+    let count = app
+        .selected_user
+        .as_deref()
+        .and_then(|selected| app.conns.users.iter().find(|row| row.user == selected))
+        .map(user_session_display_rows)
+        .map(|rows| rows.len())
+        .unwrap_or(0);
+    let last = count.saturating_sub(1);
+    if delta < 0 {
+        app.session_cursor = app.session_cursor.saturating_sub((-delta) as usize);
+    } else {
+        app.session_cursor = app.session_cursor.saturating_add(delta as usize).min(last);
+    }
+}
+
 // ── Main ────────────────────────────────────────────────────────────────────
 
 fn main() -> io::Result<()> {
@@ -784,7 +815,12 @@ fn run_app<B: Backend>(
                             return Ok(());
                         }
                         KeyCode::Esc => {
-                            if app.selected_user.take().is_some() {
+                            if app.user_detail.take().is_some() {
+                                app.selected_session_tty = None;
+                                app.session_cursor = 0;
+                                app.conns.scroll_top();
+                            } else if app.selected_user.take().is_some() {
+                                app.session_cursor = 0;
                                 app.conns.scroll_top();
                             } else {
                                 return Ok(());
@@ -797,6 +833,9 @@ fn run_app<B: Backend>(
                             app.filter.clear();
                             app.filter_mode = false;
                             app.selected_user = None;
+                            app.user_detail = None;
+                            app.selected_session_tty = None;
+                            app.session_cursor = 0;
                             app.user_cursor = 0;
                         }
                         KeyCode::Char('/') => {
@@ -811,14 +850,47 @@ fn run_app<B: Backend>(
                         KeyCode::Char('u') | KeyCode::Char('U') => {
                             app.show_users = !app.show_users;
                             app.selected_user = None;
+                            app.user_detail = None;
+                            app.selected_session_tty = None;
+                            app.session_cursor = 0;
                             app.user_cursor = 0;
                             app.conns.scroll_top();
                         }
                         KeyCode::Enter if app.show_users && app.selected_user.is_none() => {
                             if let Some(user) = app.conns.users.get(app.user_cursor) {
                                 app.selected_user = Some(user.user.clone());
+                                app.user_detail = None;
+                                app.selected_session_tty = None;
+                                app.session_cursor = 0;
                                 app.conns.scroll_top();
                             }
+                        }
+                        KeyCode::Enter
+                            if app.show_users
+                                && app.selected_user.is_some()
+                                && app.user_detail.is_none() =>
+                        {
+                            if let Some(selected) = app.selected_user.as_deref() {
+                                if let Some(user) =
+                                    app.conns.users.iter().find(|u| u.user == selected)
+                                {
+                                    if let Some(session) =
+                                        user_session_display_rows(user).get(app.session_cursor)
+                                    {
+                                        app.selected_session_tty = Some(session.tty.clone());
+                                        app.user_detail = Some(UserDetail::ProcessHistory);
+                                        app.conns.scroll_top();
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Char('t') | KeyCode::Char('T')
+                            if app.show_users
+                                && app.selected_user.is_some()
+                                && app.user_detail.is_none() =>
+                        {
+                            app.user_detail = Some(UserDetail::Timeline);
+                            app.conns.scroll_top();
                         }
                         KeyCode::Char('a') | KeyCode::Char('A') => {
                             // Toggle aggregate-by-process view.
@@ -858,6 +930,31 @@ fn run_app<B: Backend>(
                             app.user_cursor = app.conns.users.len().saturating_sub(1);
                             app.conns.scroll_bottom();
                         }
+                        KeyCode::Home
+                            if app.show_users
+                                && app.selected_user.is_some()
+                                && app.user_detail.is_none() =>
+                        {
+                            app.session_cursor = 0;
+                            app.conns.scroll_top();
+                        }
+                        KeyCode::End
+                            if app.show_users
+                                && app.selected_user.is_some()
+                                && app.user_detail.is_none() =>
+                        {
+                            let count = app
+                                .selected_user
+                                .as_deref()
+                                .and_then(|selected| {
+                                    app.conns.users.iter().find(|u| u.user == selected)
+                                })
+                                .map(user_session_display_rows)
+                                .map(|rows| rows.len())
+                                .unwrap_or(0);
+                            app.session_cursor = count.saturating_sub(1);
+                            app.conns.scroll_bottom();
+                        }
                         KeyCode::Home => app.conns.scroll_top(),
                         KeyCode::End => app.conns.scroll_bottom(),
                         KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K')
@@ -869,6 +966,20 @@ fn run_app<B: Backend>(
                             if app.show_users && app.selected_user.is_none() =>
                         {
                             move_user_cursor(app, 1);
+                        }
+                        KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K')
+                            if app.show_users
+                                && app.selected_user.is_some()
+                                && app.user_detail.is_none() =>
+                        {
+                            move_session_cursor(app, -1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J')
+                            if app.show_users
+                                && app.selected_user.is_some()
+                                && app.user_detail.is_none() =>
+                        {
+                            move_session_cursor(app, 1);
                         }
                         KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
                             app.conns.scroll_up();
@@ -1357,6 +1468,42 @@ mod tests {
     }
 
     #[test]
+    fn session_cursor_moves_inside_selected_user() {
+        let mut app = sample_app();
+        app.show_users = true;
+        app.selected_user = Some("dj".into());
+        app.conns.users = vec![UserRow {
+            user: "dj".into(),
+            online: true,
+            sessions: 2,
+            last_login: 2,
+            last_process: None,
+            session_rows: vec![
+                UserSession {
+                    user: "dj".into(),
+                    tty: "pts/1".into(),
+                    online: true,
+                    last_login: 1,
+                    last_process: None,
+                    cycles: Vec::new(),
+                },
+                UserSession {
+                    user: "dj".into(),
+                    tty: "pts/2".into(),
+                    online: true,
+                    last_login: 2,
+                    last_process: None,
+                    cycles: Vec::new(),
+                },
+            ],
+        }];
+
+        move_session_cursor(&mut app, 1);
+
+        assert_eq!(app.session_cursor, 1);
+    }
+
+    #[test]
     fn selected_user_table_shows_all_sessions() {
         let mut app = sample_app();
         app.show_users = true;
@@ -1418,5 +1565,70 @@ mod tests {
         assert!(rendered.find("pts/2").unwrap() < rendered.find("pts/1").unwrap());
         assert_eq!(rendered.matches("2021-01-01 08:00:00").count(), 1);
         assert!(rendered.contains("2023-01-01 08:00:00"));
+    }
+
+    #[test]
+    fn renders_process_and_timeline_history_with_full_timestamps() {
+        let login = 1_609_459_200;
+        let mut app = sample_app();
+        app.show_users = true;
+        app.selected_user = Some("dj".into());
+        app.selected_session_tty = Some("pts/2".into());
+        app.user_detail = Some(UserDetail::ProcessHistory);
+        app.conns.users = vec![UserRow {
+            user: "dj".into(),
+            online: false,
+            sessions: 0,
+            last_login: login,
+            last_process: None,
+            session_rows: vec![UserSession {
+                user: "dj".into(),
+                tty: "pts/2".into(),
+                online: false,
+                last_login: login,
+                last_process: None,
+                cycles: vec![crate::session_store::LoginCycle {
+                    login_time: login,
+                    logout_time: Some(login + 20),
+                    processes: vec![crate::session_store::ProcessHistory {
+                        pid: Some(42),
+                        start_ticks: 7,
+                        comm: "bash".into(),
+                        started_at: login + 10,
+                        stopped_at: Some(login + 15),
+                    }],
+                }],
+            }],
+        }];
+        let backend = TestBackend::new(120, 20);
+        let mut term = Terminal::new(backend).unwrap();
+
+        term.draw(|f| ui(f, &mut app)).unwrap();
+        let process_rendered: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(process_rendered.contains("Process history dj @ pts/2"));
+        assert!(process_rendered.contains("2021-01-01 08:00:10"));
+        assert!(process_rendered.contains("2021-01-01 08:00:15"));
+        assert!(process_rendered.contains("bash"));
+
+        app.user_detail = Some(UserDetail::Timeline);
+        term.draw(|f| ui(f, &mut app)).unwrap();
+        let timeline_rendered: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(timeline_rendered.contains("Timeline for dj"));
+        assert!(timeline_rendered.contains("LOGIN"));
+        assert!(timeline_rendered.contains("LOGOUT"));
+        assert!(timeline_rendered.contains("PROCESS STARTED"));
+        assert!(timeline_rendered.contains("PROCESS STOPPED"));
     }
 }

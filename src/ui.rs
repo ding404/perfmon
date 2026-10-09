@@ -3,7 +3,10 @@
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::conns::{AggRow, ConnStat};
+use crate::conns::{
+    events_for_user, user_session_display_rows, AggRow, ConnStat, SessionEventKind, UserRow,
+    UserSession,
+};
 use crate::session_store::ProcessHistory;
 use crate::{
     fmt_time_plus, format_bytes_short, format_speed, shanghai_hms, sparkline_max_f, App,
@@ -648,13 +651,30 @@ struct UserTableRow {
     last_process: Option<crate::conns::SessionProcess>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UserCursorMode {
+    User,
+    Session,
+}
+
 /// Render users aggregated by username, or all sessions for the selected user.
 fn render_user_panel(f: &mut Frame, area: Rect, app: &mut App) {
     let users = app.conns.users.clone();
     if let Some(selected) = app.selected_user.clone() {
         if let Some(user) = users.iter().find(|user| user.user == selected) {
-            let mut rows: Vec<UserTableRow> = user
-                .session_rows
+            if app.user_detail == Some(crate::UserDetail::ProcessHistory) {
+                if let Some(tty) = app.selected_session_tty.as_deref() {
+                    if let Some(session) = user.session_rows.iter().find(|s| s.tty == tty) {
+                        render_process_history(f, area, app, user, session);
+                        return;
+                    }
+                }
+            } else if app.user_detail == Some(crate::UserDetail::Timeline) {
+                render_user_timeline(f, area, app, user);
+                return;
+            }
+
+            let rows: Vec<UserTableRow> = user_session_display_rows(user)
                 .iter()
                 .map(|session| UserTableRow {
                     user: session.user.clone(),
@@ -665,7 +685,6 @@ fn render_user_panel(f: &mut Frame, area: Rect, app: &mut App) {
                     last_process: session.last_process.clone(),
                 })
                 .collect();
-            sort_session_table_rows(&mut rows);
             render_user_table(
                 f,
                 area,
@@ -673,7 +692,7 @@ fn render_user_panel(f: &mut Frame, area: Rect, app: &mut App) {
                 format!("Sessions for {}", user.user),
                 rows,
                 " no session records ",
-                false,
+                UserCursorMode::Session,
             );
             return;
         }
@@ -698,26 +717,8 @@ fn render_user_panel(f: &mut Frame, area: Rect, app: &mut App) {
         "Users".to_string(),
         rows,
         " no user records ",
-        true,
+        UserCursorMode::User,
     );
-}
-
-fn sort_session_table_rows(rows: &mut [UserTableRow]) {
-    rows.sort_by(|a, b| {
-        let a_started = a
-            .last_process
-            .as_ref()
-            .map(|process| process.start_ticks)
-            .unwrap_or(0);
-        let b_started = b
-            .last_process
-            .as_ref()
-            .map(|process| process.start_ticks)
-            .unwrap_or(0);
-        b_started
-            .cmp(&a_started)
-            .then_with(|| b.last_login.cmp(&a.last_login))
-    });
 }
 
 fn render_user_table(
@@ -727,11 +728,11 @@ fn render_user_table(
     title_prefix: String,
     rows: Vec<UserTableRow>,
     empty_message: &str,
-    selectable: bool,
+    cursor_mode: UserCursorMode,
 ) {
     let max_rows = area.height.saturating_sub(3) as usize;
     let page_size = max_rows.max(1);
-    if selectable {
+    if cursor_mode == UserCursorMode::User {
         if rows.is_empty() {
             app.user_cursor = 0;
             app.conns.scroll = 0;
@@ -745,20 +746,30 @@ fn render_user_table(
             }
             app.conns.scroll = app.conns.scroll.min(max_scroll);
         }
+    } else if rows.is_empty() {
+        app.session_cursor = 0;
+        app.conns.scroll = 0;
     } else {
-        app.conns.clamp_scroll(rows.len(), page_size);
+        app.session_cursor = app.session_cursor.min(rows.len() - 1);
+        let max_scroll = rows.len().saturating_sub(page_size);
+        if app.session_cursor < app.conns.scroll {
+            app.conns.scroll = app.session_cursor;
+        } else if app.session_cursor >= app.conns.scroll.saturating_add(page_size) {
+            app.conns.scroll = app.session_cursor + 1 - page_size;
+        }
+        app.conns.scroll = app.conns.scroll.min(max_scroll);
     }
+    let cursor = match cursor_mode {
+        UserCursorMode::User => app.user_cursor,
+        UserCursorMode::Session => app.session_cursor,
+    };
     let first = if rows.is_empty() {
         0
     } else {
         app.conns.scroll + 1
     };
     let last = (app.conns.scroll + max_rows).min(rows.len());
-    let navigation = if selectable {
-        "↑↓:select"
-    } else {
-        "↑↓:scroll"
-    };
+    let navigation = "↑↓:select";
     let title = format!(
         " {} {}-{}/{}  {} {} ",
         title_prefix,
@@ -766,10 +777,10 @@ fn render_user_table(
         last.max(first),
         rows.len(),
         navigation,
-        if title_prefix == "Users" {
+        if cursor_mode == UserCursorMode::User {
             "Enter: sessions  u:users c:connections"
         } else {
-            "Esc: back  u:users c:connections"
+            "Enter:processes  t:timeline  Esc:back"
         }
     );
     let block = Block::default().borders(Borders::ALL).title(title);
@@ -804,7 +815,7 @@ fn render_user_table(
         .take(max_rows.max(1))
         .enumerate()
         .map(|(index, user)| {
-            let selected = selectable && app.conns.scroll + index == app.user_cursor;
+            let selected = app.conns.scroll + index == cursor;
             let style = if selected {
                 Style::default()
                     .fg(Color::White)
@@ -850,6 +861,148 @@ fn render_user_table(
         .widths(widths)
         .rows(rows);
     f.render_widget(table, area);
+}
+
+fn render_process_history(
+    f: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    user: &UserRow,
+    session: &UserSession,
+) {
+    let mut processes: Vec<ProcessHistory> = session
+        .cycles
+        .iter()
+        .flat_map(|cycle| cycle.processes.iter().cloned())
+        .collect();
+    sort_process_history(&mut processes);
+    let max_rows = area.height.saturating_sub(3) as usize;
+    app.conns.clamp_scroll(processes.len(), max_rows.max(1));
+    let title = format!(
+        " Process history {} @ {}  Esc:back ",
+        user.user, session.tty
+    );
+    let block = Block::default().borders(Borders::ALL).title(title);
+    if processes.is_empty() {
+        f.render_widget(Paragraph::new(" no process history ").block(block), area);
+        return;
+    }
+    let header = Row::new(vec![
+        Cell::from("STARTED"),
+        Cell::from("STOPPED"),
+        Cell::from("PID"),
+        Cell::from("PROCESS"),
+    ])
+    .style(Style::default().add_modifier(Modifier::BOLD));
+    let rows = processes
+        .iter()
+        .skip(app.conns.scroll)
+        .take(max_rows.max(1))
+        .enumerate()
+        .map(|(index, process)| {
+            let style = if (app.conns.scroll + index) % 2 == 1 {
+                Style::default().bg(ZEBRA)
+            } else {
+                Style::default()
+            };
+            Row::new(vec![
+                Cell::from(format_epoch_clock(process.started_at)),
+                Cell::from(
+                    process
+                        .stopped_at
+                        .map(format_epoch_clock)
+                        .unwrap_or_else(|| "running".to_string()),
+                ),
+                Cell::from(
+                    process
+                        .pid
+                        .map(|pid| pid.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                ),
+                Cell::from(process.comm.clone()),
+            ])
+            .style(style)
+        });
+    let table = Table::default()
+        .header(header)
+        .block(block)
+        .column_spacing(1)
+        .widths([
+            Constraint::Length(19),
+            Constraint::Length(19),
+            Constraint::Length(8),
+            Constraint::Min(12),
+        ])
+        .rows(rows);
+    f.render_widget(table, area);
+}
+
+fn render_user_timeline(f: &mut Frame, area: Rect, app: &mut App, user: &UserRow) {
+    let events = events_for_user(user);
+    let max_rows = area.height.saturating_sub(3) as usize;
+    app.conns.clamp_scroll(events.len(), max_rows.max(1));
+    let title = format!(" Timeline for {}  Esc:back ", user.user);
+    let block = Block::default().borders(Borders::ALL).title(title);
+    if events.is_empty() {
+        f.render_widget(Paragraph::new(" no session events ").block(block), area);
+        return;
+    }
+    let header = Row::new(vec![
+        Cell::from("TIME"),
+        Cell::from("EVENT"),
+        Cell::from("TTY"),
+        Cell::from("PID"),
+        Cell::from("DETAIL"),
+    ])
+    .style(Style::default().add_modifier(Modifier::BOLD));
+    let rows = events
+        .iter()
+        .skip(app.conns.scroll)
+        .take(max_rows.max(1))
+        .enumerate()
+        .map(|(index, event)| {
+            let detail = event.comm.clone().unwrap_or_else(|| "-".to_string());
+            let style = if (app.conns.scroll + index) % 2 == 1 {
+                Style::default().bg(ZEBRA)
+            } else {
+                Style::default()
+            };
+            Row::new(vec![
+                Cell::from(format_epoch_clock(event.timestamp)),
+                Cell::from(session_event_label(event.kind)),
+                Cell::from(event.tty.clone()),
+                Cell::from(
+                    event
+                        .pid
+                        .map(|pid| pid.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                ),
+                Cell::from(detail),
+            ])
+            .style(style)
+        });
+    let table = Table::default()
+        .header(header)
+        .block(block)
+        .column_spacing(1)
+        .widths([
+            Constraint::Length(19),
+            Constraint::Length(16),
+            Constraint::Length(8),
+            Constraint::Length(8),
+            Constraint::Min(12),
+        ])
+        .rows(rows);
+    f.render_widget(table, area);
+}
+
+fn session_event_label(kind: SessionEventKind) -> &'static str {
+    match kind {
+        SessionEventKind::Login => "LOGIN",
+        SessionEventKind::Logout => "LOGOUT",
+        SessionEventKind::ProcessStarted => "PROCESS STARTED",
+        SessionEventKind::ProcessStopped => "PROCESS STOPPED",
+    }
 }
 
 /// Column that the Top Connections list can be sorted by. `Throughput` is the

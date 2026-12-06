@@ -4,7 +4,19 @@ import PerfmonFFI
 
 @MainActor
 final class MonitorModel: ObservableObject {
+    /// One entry per waveform row, in display order.
+    enum Metric: Int, CaseIterable {
+        case download, upload, cpu, memory, swap, diskRead, diskWrite, diskSpace
+    }
+
+    /// 24 hours at the 1 Hz sampling rate.
+    static let historyCapacity = 86_400
+
     @Published var snapshot = PerfmonSnapshot()
+    @Published private(set) var histories = Array(
+        repeating: RingBuffer(capacity: MonitorModel.historyCapacity),
+        count: Metric.allCases.count
+    )
     var onUpdate: (() -> Void)?
 
     private var handle: OpaquePointer?
@@ -31,8 +43,25 @@ final class MonitorModel: ObservableObject {
         guard let handle else { return }
         var next = PerfmonSnapshot()
         guard perfmon_sample(handle, &next) != 0 else { return }
+        record(next)
         snapshot = next
         onUpdate?()
+    }
+
+    private func record(_ sample: PerfmonSnapshot) {
+        let values: [Double] = [
+            Double(sample.rx_bytes_per_sec),
+            Double(sample.tx_bytes_per_sec),
+            sample.cpu_percent,
+            sample.memory_percent,
+            sample.swap_percent,
+            Double(sample.disk_read_bytes_per_sec),
+            Double(sample.disk_write_bytes_per_sec),
+            sample.disk_used_percent,
+        ]
+        for (index, value) in values.enumerated() {
+            histories[index].append(value)
+        }
     }
 
     var statusText: String {
@@ -46,6 +75,7 @@ final class PerformanceMonitorDelegate: NSObject, NSApplicationDelegate {
     private let statusWidth: CGFloat = 500
     private var statusItem: NSStatusItem?
     private var model: MonitorModel?
+    private var popover: NSPopover?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let model = MonitorModel()
@@ -54,10 +84,36 @@ final class PerformanceMonitorDelegate: NSObject, NSApplicationDelegate {
         }
         self.model = model
 
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = NSHostingController(
+            rootView: HistoryPanel(model: model, onQuit: { NSApplication.shared.terminate(nil) })
+        )
+        self.popover = popover
+
         let statusItem = NSStatusBar.system.statusItem(withLength: statusWidth)
-        statusItem.menu = makeMenu()
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
         self.statusItem = statusItem
         updateStatusItem()
+    }
+
+    /// Left click toggles the history panel; right click shows the Quit menu.
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        if let event = NSApp.currentEvent, event.type == .rightMouseUp {
+            NSMenu.popUpContextMenu(makeMenu(), with: event, for: sender)
+            return
+        }
+        guard let popover, let button = statusItem?.button else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+        } else {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
     }
 
     private func updateStatusItem() {

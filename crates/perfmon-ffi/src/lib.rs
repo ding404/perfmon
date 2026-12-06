@@ -19,6 +19,9 @@ pub struct PerfmonSnapshot {
     pub disk_read_bytes_per_sec: u64,
     pub disk_write_bytes_per_sec: u64,
     pub disk_available_bytes: u64,
+    pub disk_used_percent: f64,
+    pub disk_total_bytes: u64,
+    pub disk_used_bytes: u64,
     pub uptime_seconds: f64,
     pub valid: u8,
 }
@@ -105,10 +108,13 @@ pub unsafe extern "C" fn perfmon_sample(
             )
         })
         .unwrap_or_default();
-    let disk_available_bytes = handle
-        .monitor
-        .disk_space()
+    let disk_space = handle.monitor.disk_space();
+    let disk_available_bytes = disk_space
+        .as_ref()
         .map(|space| space.available_bytes)
+        .unwrap_or_default();
+    let (disk_used_percent, disk_total_bytes, disk_used_bytes) = disk_space
+        .map(|space| (space.used_percent, space.total_bytes, space.used_bytes))
         .unwrap_or_default();
 
     *out = PerfmonSnapshot {
@@ -120,6 +126,9 @@ pub unsafe extern "C" fn perfmon_sample(
         disk_read_bytes_per_sec,
         disk_write_bytes_per_sec,
         disk_available_bytes,
+        disk_used_percent,
+        disk_total_bytes,
+        disk_used_bytes,
         uptime_seconds: handle.monitor.host_uptime_seconds().unwrap_or(0.0),
         valid: 1,
     };
